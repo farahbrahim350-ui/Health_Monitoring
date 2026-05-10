@@ -1,0 +1,1106 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FIFI – Health Dashboard</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,300;14..32,400;14..32,500;14..32,600;14..32,700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+import { getDatabase, ref, onValue, push, set, remove, get } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyBhIqQorjK8Fx8DuTB9IaROicTr_XPDSME",
+  authDomain: "fifi-33977.firebaseapp.com",
+  databaseURL: "https://fifi-33977-default-rtdb.firebaseio.com",
+  projectId: "fifi-33977",
+  storageBucket: "fifi-33977.appspot.com",
+  messagingSenderId: "000000000000",
+  appId: "fifi-33977"
+};
+
+const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite-preview:generateContent?key=AIzaSyBhIqQorjK8Fx8DuTB9IaROicTr_XPDSME`;
+
+const app = initializeApp(firebaseConfig);
+const db = getDatabase(app);
+
+let currentUser = null;
+let currentRole = null;
+let currentPatientId = null;
+let tempChart = null, hrChart = null, humChart = null;
+let tempChartDoctor = null, hrChartDoctor = null, humChartDoctor = null;
+let tempHistory = [], hrHistory = [], humHistory = [];
+let latestTemp = null, latestHR = null, latestHum = null;
+let aiInterval = null;
+let patientsList = [];
+let saveInterval = null;
+
+const $ = id => document.getElementById(id);
+
+function showScreen(screenId) {
+  document.querySelectorAll('.screen').forEach(s => s.classList.add('hidden'));
+  $(screenId).classList.remove('hidden');
+}
+
+function setTab(containerId, name) {
+  const container = $(containerId);
+  if (!container) return;
+  container.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  container.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('hidden', p.id !== `${containerId}-${name}`));
+}
+
+function showToast(msg, isError = false) {
+  const toast = $('toast');
+  toast.textContent = msg;
+  toast.style.background = isError ? '#dc2626' : '#10b981';
+  toast.classList.add('show');
+  setTimeout(() => toast.classList.remove('show'), 3000);
+}
+
+function escapeHtml(str) { 
+  if (!str) return '';
+  return str.replace(/[&<>]/g, function(m){
+    if(m==='&') return '&amp;'; 
+    if(m==='<') return '&lt;'; 
+    if(m==='>') return '&gt;'; 
+    return m;
+  }); 
+}
+
+/* ═══ SIMULATION DE DONNÉES CAPTEUR (pour test) ═══════════════════════════════ */
+function generateRandomValue(base, variance) {
+  return base + (Math.random() - 0.5) * variance;
+}
+
+// Sauvegarde automatique des données toutes les 1 minute (60 secondes)
+async function savePatientData() {
+  if (!currentPatientId || currentRole !== 'patient') return;
+  
+  const now = Date.now();
+  
+  // Générer des valeurs réalistes
+  let newTemp = 36.5;
+  let newHR = 72;
+  let newHum = 50;
+  
+  if (latestTemp !== null) {
+    newTemp = generateRandomValue(latestTemp, 0.3);
+    newTemp = Math.min(39.5, Math.max(35.0, newTemp));
+  } else {
+    newTemp = generateRandomValue(36.5, 0.5);
+  }
+  
+  if (latestHR !== null) {
+    newHR = generateRandomValue(latestHR, 5);
+    newHR = Math.min(120, Math.max(50, Math.round(newHR)));
+  } else {
+    newHR = Math.round(generateRandomValue(75, 10));
+  }
+  
+  if (latestHum !== null) {
+    newHum = generateRandomValue(latestHum, 3);
+    newHum = Math.min(80, Math.max(20, newHum));
+  } else {
+    newHum = generateRandomValue(50, 8);
+  }
+  
+  latestTemp = parseFloat(newTemp.toFixed(1));
+  latestHR = newHR;
+  latestHum = parseFloat(newHum.toFixed(0));
+  
+  // Sauvegarder les valeurs actuelles
+  await set(ref(db, `patient_data/${currentPatientId}/temperature`), latestTemp);
+  await set(ref(db, `patient_data/${currentPatientId}/heart_rate`), latestHR);
+  await set(ref(db, `patient_data/${currentPatientId}/humidity`), latestHum);
+  
+  // Sauvegarder l'historique
+  await push(ref(db, `patient_data/${currentPatientId}/temp_history`), { value: latestTemp, ts: now });
+  await push(ref(db, `patient_data/${currentPatientId}/hr_history`), { value: latestHR, ts: now });
+  await push(ref(db, `patient_data/${currentPatientId}/hum_history`), { value: latestHum, ts: now });
+  
+  // Nettoyer l'historique pour garder seulement les 60 dernières entrées (1h max)
+  await cleanOldHistory(currentPatientId);
+  
+  // Mettre à jour l'affichage
+  updateCard('temp', latestTemp, '°C', 36.0, 37.5);
+  updateCard('hr', latestHR, ' BPM', 60, 100);
+  updateCard('hum', latestHum, '%', 30, 70);
+  
+  console.log(`📊 Données sauvegardées à ${new Date(now).toLocaleTimeString()}: Temp=${latestTemp}°C, HR=${latestHR} BPM, Hum=${latestHum}%`);
+}
+
+async function cleanOldHistory(patientId) {
+  const maxEntries = 60; // Garder seulement les 60 dernières entrées (1h avec sauvegarde chaque minute)
+  
+  const tempSnapshot = await get(ref(db, `patient_data/${patientId}/temp_history`));
+  const hrSnapshot = await get(ref(db, `patient_data/${patientId}/hr_history`));
+  const humSnapshot = await get(ref(db, `patient_data/${patientId}/hum_history`));
+  
+  const cleanCollection = async (snapshot, path) => {
+    if (!snapshot.exists()) return;
+    const entries = Object.entries(snapshot.val());
+    if (entries.length > maxEntries) {
+      const toDelete = entries.slice(0, entries.length - maxEntries);
+      for (const [key] of toDelete) {
+        await remove(ref(db, `${path}/${key}`));
+      }
+    }
+  };
+  
+  await cleanCollection(tempSnapshot, `patient_data/${patientId}/temp_history`);
+  await cleanCollection(hrSnapshot, `patient_data/${patientId}/hr_history`);
+  await cleanCollection(humSnapshot, `patient_data/${patientId}/hum_history`);
+}
+
+/* ═══ AUTHENTIFICATION ═══════════════════════════════════════════════════════ */
+window.handleLogin = async () => {
+  const email = $('login-email').value.trim().toLowerCase();
+  const password = $('login-password').value;
+  if (!email || !password) { showToast('Veuillez remplir tous les champs', true); return; }
+  
+  try {
+    const usersRef = ref(db, 'users');
+    const snapshot = await get(usersRef);
+    
+    if (snapshot.exists()) {
+      let foundUser = null;
+      const users = snapshot.val();
+      
+      for (const [uid, userData] of Object.entries(users)) {
+        if (userData.email && userData.email.toLowerCase() === email && userData.password === password) {
+          foundUser = { uid, ...userData };
+          break;
+        }
+      }
+      
+      if (foundUser) {
+        currentUser = foundUser;
+        currentRole = foundUser.role;
+        currentPatientId = foundUser.uid;
+        sessionStorage.setItem('currentUser', JSON.stringify(foundUser));
+        showToast(`Bienvenue ${foundUser.displayName || foundUser.email}`);
+        initializeAppAfterLogin();
+      } else {
+        showToast('Email ou mot de passe incorrect', true);
+      }
+    } else {
+      showToast('Aucun utilisateur trouvé', true);
+    }
+  } catch(e) {
+    console.error(e);
+    showToast('Erreur de connexion', true);
+  }
+};
+
+window.handleRegister = async () => {
+  const email = $('register-email').value.trim().toLowerCase();
+  const password = $('register-password').value;
+  const role = $('register-role').value;
+  const displayName = $('register-name').value.trim() || email.split('@')[0];
+  
+  if (!email || !password) { showToast('Veuillez remplir tous les champs', true); return; }
+  if (password.length < 4) { showToast('Mot de passe (4+ caractères)', true); return; }
+  
+  try {
+    const usersRef = ref(db, 'users');
+    const snapshot = await get(usersRef);
+    let emailExists = false;
+    
+    if (snapshot.exists()) {
+      const users = snapshot.val();
+      for (const userData of Object.values(users)) {
+        if (userData.email && userData.email.toLowerCase() === email) {
+          emailExists = true;
+          break;
+        }
+      }
+    }
+    
+    if (emailExists) {
+      showToast('Cet email est déjà utilisé', true);
+      return;
+    }
+    
+    const uid = `user_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+    const newUser = {
+      uid,
+      email,
+      password,
+      role,
+      displayName,
+      createdAt: Date.now()
+    };
+    
+    await set(ref(db, `users/${uid}`), newUser);
+    
+    if (role === 'patient') {
+      await set(ref(db, `patient_data/${uid}/initialized`), true);
+      await set(ref(db, `patient_data/${uid}/temperature`), 36.6);
+      await set(ref(db, `patient_data/${uid}/heart_rate`), 75);
+      await set(ref(db, `patient_data/${uid}/humidity`), 50);
+      
+      // Ajouter quelques données historiques initiales
+      const now = Date.now();
+      for (let i = 10; i >= 0; i--) {
+        const ts = now - i * 60000; // toutes les minutes
+        await push(ref(db, `patient_data/${uid}/temp_history`), { value: 36.5 + Math.sin(i * 0.3) * 0.3, ts });
+        await push(ref(db, `patient_data/${uid}/hr_history`), { value: 72 + Math.cos(i * 0.2) * 5, ts });
+        await push(ref(db, `patient_data/${uid}/hum_history`), { value: 48 + Math.sin(i * 0.4) * 3, ts });
+      }
+    }
+    
+    showToast('Compte créé ! Veuillez vous connecter');
+    
+    document.querySelectorAll('.auth-tab').forEach(t => t.classList.remove('active'));
+    document.querySelector('.auth-tab').classList.add('active');
+    document.querySelectorAll('.auth-panel').forEach(p => p.classList.remove('active'));
+    $('#login-panel').classList.add('active');
+    
+    $('#register-email').value = '';
+    $('#register-password').value = '';
+    $('#register-name').value = '';
+    
+  } catch(e) {
+    console.error(e);
+    showToast('Erreur lors de la création', true);
+  }
+};
+
+window.handleLogout = () => {
+  if (aiInterval) clearInterval(aiInterval);
+  if (saveInterval) clearInterval(saveInterval);
+  currentUser = null;
+  currentRole = null;
+  currentPatientId = null;
+  sessionStorage.removeItem('currentUser');
+  showToast('Déconnecté');
+  showScreen('auth-screen');
+};
+
+function initializeAppAfterLogin() {
+  showScreen('app-screen');
+  
+  $('user-email').textContent = currentUser.email;
+  $('user-displayname').textContent = currentUser.displayName || currentUser.email.split('@')[0];
+  $('role-badge').textContent = currentRole === 'doctor' ? '👨‍⚕️ Docteur' : '👤 Patient';
+  $('role-badge').className = `role-badge ${currentRole}`;
+  
+  if (currentRole === 'doctor') {
+    $('doctor-views').style.display = 'block';
+    $('patient-views').style.display = 'none';
+    loadPatientsForDoctor();
+    initDoctorCharts();
+    setTab('doctor-views', 'doctor-dashboard');
+  } else {
+    $('doctor-views').style.display = 'none';
+    $('patient-views').style.display = 'block';
+    currentPatientId = currentUser.uid;
+    startPatientListeners();
+    initPatientCharts();
+    setTab('patient-views', 'dashboard');
+    
+    // Démarrer la sauvegarde automatique toutes les 1 minute (60000 ms)
+    if (saveInterval) clearInterval(saveInterval);
+    saveInterval = setInterval(() => savePatientData(), 60000);
+    
+    // Sauvegarder immédiatement au démarrage
+    setTimeout(() => savePatientData(), 1000);
+    
+    // IA toutes les 30 secondes
+    if (aiInterval) clearInterval(aiInterval);
+    aiInterval = setInterval(autoAnalyze, 30000);
+    setTimeout(autoAnalyze, 2000);
+  }
+}
+
+/* ═══ CHARGEMENT DES PATIENTS POUR DOCTEUR ═══════════════════════════════════ */
+async function loadPatientsForDoctor() {
+  if (currentRole !== 'doctor') return;
+  const snapshot = await get(ref(db, 'users'));
+  if (snapshot.exists()) {
+    patientsList = [];
+    const users = snapshot.val();
+    for (const [uid, data] of Object.entries(users)) {
+      if (data.role === 'patient') {
+        patientsList.push({ uid, email: data.email, displayName: data.displayName || data.email.split('@')[0] });
+      }
+    }
+    const select = $('patient-select');
+    if (select) {
+      select.innerHTML = '<option value="">-- Sélectionner un patient --</option>' + 
+        patientsList.map(p => `<option value="${p.uid}">${p.displayName} (${p.email})</option>`).join('');
+    }
+    
+    if (patientsList.length > 0 && !currentPatientId) {
+      currentPatientId = patientsList[0].uid;
+      if (select) select.value = currentPatientId;
+      startDoctorListeners();
+    }
+  }
+}
+
+window.selectPatient = (uid) => {
+  if (!uid) return;
+  currentPatientId = uid;
+  startDoctorListeners();
+  showToast(`Patient chargé`);
+};
+
+/* ═══ ÉCOUTE DES DONNÉES PATIENT SIDE PATIENT ═════════════════════════════════ */
+function startPatientListeners() {
+  if (!currentPatientId) return;
+  
+  const patientDataPath = `patient_data/${currentPatientId}`;
+  const TEN_MINUTES = 10 * 60 * 1000;
+  
+  onValue(ref(db, `${patientDataPath}/temperature`), snap => {
+    if (snap.val() !== null) { latestTemp = parseFloat(snap.val()); updateCard('temp', latestTemp, '°C', 36.0, 37.5); }
+  });
+  onValue(ref(db, `${patientDataPath}/heart_rate`), snap => {
+    if (snap.val() !== null) { latestHR = parseFloat(snap.val()); updateCard('hr', latestHR, ' BPM', 60, 100); }
+  });
+  onValue(ref(db, `${patientDataPath}/humidity`), snap => {
+    if (snap.val() !== null) { latestHum = parseFloat(snap.val()); updateCard('hum', latestHum, '%', 30, 70); }
+  });
+  
+  // Historique - DERNIÈRES 10 MINUTES SEULEMENT
+  onValue(ref(db, `${patientDataPath}/temp_history`), snap => {
+    const raw = snap.val(); 
+    const now = Date.now();
+    const tenMinutesAgo = now - TEN_MINUTES;
+    tempHistory = raw ? Object.values(raw).filter(v => v.ts >= tenMinutesAgo).sort((a,b) => a.ts - b.ts).map(v => ({ value: v.value, ts: v.ts })) : [];
+    if (tempChart) updatePatientChart(tempChart, tempHistory);
+  });
+  
+  onValue(ref(db, `${patientDataPath}/hr_history`), snap => {
+    const raw = snap.val(); 
+    const now = Date.now();
+    const tenMinutesAgo = now - TEN_MINUTES;
+    hrHistory = raw ? Object.values(raw).filter(v => v.ts >= tenMinutesAgo).sort((a,b) => a.ts - b.ts).map(v => ({ value: v.value, ts: v.ts })) : [];
+    if (hrChart) updatePatientChart(hrChart, hrHistory);
+  });
+  
+  onValue(ref(db, `${patientDataPath}/hum_history`), snap => {
+    const raw = snap.val(); 
+    const now = Date.now();
+    const tenMinutesAgo = now - TEN_MINUTES;
+    humHistory = raw ? Object.values(raw).filter(v => v.ts >= tenMinutesAgo).sort((a,b) => a.ts - b.ts).map(v => ({ value: v.value, ts: v.ts })) : [];
+    if (humChart) updatePatientChart(humChart, humHistory);
+  });
+  
+  onValue(ref(db, `${patientDataPath}/medications`), snap => {
+    const data = snap.val();
+    if (data) renderMeds(data);
+  });
+  
+  onValue(ref(db, `${patientDataPath}/alerts`), snap => {
+    const data = snap.val();
+    const list = data ? Object.entries(data).map(([key, val]) => ({ key, ...val })).sort((a,b)=>b.ts-a.ts).slice(0,50) : [];
+    renderAlerts(list);
+  });
+}
+
+/* ═══ ÉCOUTE DES DONNÉES PATIENT SIDE DOCTEUR ═════════════════════════════════ */
+function startDoctorListeners() {
+  if (!currentPatientId) return;
+  
+  const patientDataPath = `patient_data/${currentPatientId}`;
+  const TEN_MINUTES = 10 * 60 * 1000;
+  
+  onValue(ref(db, `${patientDataPath}/temperature`), snap => {
+    if (snap.val() !== null) { latestTemp = parseFloat(snap.val()); updateDoctorStats(); }
+  });
+  onValue(ref(db, `${patientDataPath}/heart_rate`), snap => {
+    if (snap.val() !== null) { latestHR = parseFloat(snap.val()); updateDoctorStats(); }
+  });
+  onValue(ref(db, `${patientDataPath}/humidity`), snap => {
+    if (snap.val() !== null) { latestHum = parseFloat(snap.val()); updateDoctorStats(); }
+  });
+  
+  onValue(ref(db, `${patientDataPath}/temp_history`), snap => {
+    const raw = snap.val(); 
+    const now = Date.now();
+    const tenMinutesAgo = now - TEN_MINUTES;
+    tempHistory = raw ? Object.values(raw).filter(v => v.ts >= tenMinutesAgo).sort((a,b) => a.ts - b.ts).map(v => ({ value: v.value, ts: v.ts })) : [];
+    if (tempChartDoctor) updateDoctorChart(tempChartDoctor, tempHistory);
+  });
+  
+  onValue(ref(db, `${patientDataPath}/hr_history`), snap => {
+    const raw = snap.val(); 
+    const now = Date.now();
+    const tenMinutesAgo = now - TEN_MINUTES;
+    hrHistory = raw ? Object.values(raw).filter(v => v.ts >= tenMinutesAgo).sort((a,b) => a.ts - b.ts).map(v => ({ value: v.value, ts: v.ts })) : [];
+    if (hrChartDoctor) updateDoctorChart(hrChartDoctor, hrHistory);
+  });
+  
+  onValue(ref(db, `${patientDataPath}/hum_history`), snap => {
+    const raw = snap.val(); 
+    const now = Date.now();
+    const tenMinutesAgo = now - TEN_MINUTES;
+    humHistory = raw ? Object.values(raw).filter(v => v.ts >= tenMinutesAgo).sort((a,b) => a.ts - b.ts).map(v => ({ value: v.value, ts: v.ts })) : [];
+    if (humChartDoctor) updateDoctorChart(humChartDoctor, humHistory);
+  });
+  
+  onValue(ref(db, `${patientDataPath}/medications`), snap => {
+    const data = snap.val();
+    if (data) renderMedsDoctor(data);
+  });
+  
+  onValue(ref(db, `${patientDataPath}/alerts`), snap => {
+    const data = snap.val();
+    const list = data ? Object.entries(data).map(([key, val]) => ({ key, ...val })).sort((a,b)=>b.ts-a.ts).slice(0,50) : [];
+    renderAlertsDoctor(list);
+  });
+}
+
+function updateDoctorStats() {
+  $('doctor-temp').textContent = latestTemp !== null ? latestTemp.toFixed(1) + '°C' : '---';
+  $('doctor-hr').textContent = latestHR !== null ? Math.round(latestHR) + ' BPM' : '---';
+  $('doctor-hum').textContent = latestHum !== null ? Math.round(latestHum) + '%' : '---';
+}
+
+/* ═══ INITIALISATION DES CHARTES ═════════════════════════════════════════════ */
+function initPatientCharts() {
+  const ctxTemp = $('temp-chart')?.getContext('2d');
+  const ctxHr = $('hr-chart')?.getContext('2d');
+  const ctxHum = $('hum-chart')?.getContext('2d');
+  
+  if (ctxTemp && !tempChart) {
+    tempChart = new Chart(ctxTemp, {
+      type: 'line',
+      data: { labels: [], datasets: [{ data: [], borderColor: '#e74c3c', borderWidth: 2.5, fill: false, tension: 0.3 }] },
+      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: false } } }
+    });
+  }
+  if (ctxHr && !hrChart) {
+    hrChart = new Chart(ctxHr, {
+      type: 'line',
+      data: { labels: [], datasets: [{ data: [], borderColor: '#e67e22', borderWidth: 2.5, fill: false, tension: 0.3 }] },
+      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: false } } }
+    });
+  }
+  if (ctxHum && !humChart) {
+    humChart = new Chart(ctxHum, {
+      type: 'line',
+      data: { labels: [], datasets: [{ data: [], borderColor: '#3498db', borderWidth: 2.5, fill: false, tension: 0.3 }] },
+      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: false } } }
+    });
+  }
+}
+
+function initDoctorCharts() {
+  const ctxTemp = $('temp-chart-doctor')?.getContext('2d');
+  const ctxHr = $('hr-chart-doctor')?.getContext('2d');
+  const ctxHum = $('hum-chart-doctor')?.getContext('2d');
+  
+  if (ctxTemp && !tempChartDoctor) {
+    tempChartDoctor = new Chart(ctxTemp, {
+      type: 'line',
+      data: { labels: [], datasets: [{ data: [], borderColor: '#e74c3c', borderWidth: 2.5, fill: false, tension: 0.3 }] },
+      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: false } } }
+    });
+  }
+  if (ctxHr && !hrChartDoctor) {
+    hrChartDoctor = new Chart(ctxHr, {
+      type: 'line',
+      data: { labels: [], datasets: [{ data: [], borderColor: '#e67e22', borderWidth: 2.5, fill: false, tension: 0.3 }] },
+      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: false } } }
+    });
+  }
+  if (ctxHum && !humChartDoctor) {
+    humChartDoctor = new Chart(ctxHum, {
+      type: 'line',
+      data: { labels: [], datasets: [{ data: [], borderColor: '#3498db', borderWidth: 2.5, fill: false, tension: 0.3 }] },
+      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: false } } }
+    });
+  }
+}
+
+function updatePatientChart(chart, hist) {
+  if (!chart) return;
+  if (!hist.length) {
+    chart.data.labels = [];
+    chart.data.datasets[0].data = [];
+    chart.update();
+    return;
+  }
+  chart.data.labels = hist.map(h => { const d = new Date(h.ts); return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`; });
+  chart.data.datasets[0].data = hist.map(h => +h.value.toFixed(1));
+  chart.update();
+}
+
+function updateDoctorChart(chart, hist) {
+  if (!chart) return;
+  if (!hist.length) {
+    chart.data.labels = [];
+    chart.data.datasets[0].data = [];
+    chart.update();
+    return;
+  }
+  chart.data.labels = hist.map(h => { const d = new Date(h.ts); return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`; });
+  chart.data.datasets[0].data = hist.map(h => +h.value.toFixed(1));
+  chart.update();
+}
+
+/* ═══ CARTES VITALES ═════════════════════════════════════════════════════════ */
+function updateCard(key, value, unit, min, max) {
+  if (value === null) return;
+  const v = parseFloat(value);
+  const ok = v >= min && v <= max;
+  const fmt = key === 'temp' ? v.toFixed(1) : Math.round(v);
+  $(`${key}-value`).textContent = fmt + unit;
+  
+  const labels = { temp: { low: '⬇️ Hypothermie', high: '⬆️ Fièvre', ok: '✓ Normal' },
+                   hr: { low: '⬇️ Bradycardie', high: '⬆️ Tachycardie', ok: '✓ Normal' },
+                   hum: { low: '⚠️ Air trop sec', high: '⚠️ Air trop humide', ok: '✓ Confortable' } };
+  const lbl = v < min ? labels[key].low : v > max ? labels[key].high : labels[key].ok;
+  $(`${key}-status`).textContent = lbl;
+  $(`${key}-status`).className = `vital-status ${ok ? 'ok' : 'warn'}`;
+  
+  if (!ok && currentRole !== 'doctor') saveAlert(key, v, unit);
+}
+
+async function saveAlert(key, value, unit) {
+  if (!currentPatientId) return;
+  const names = { temp: 'Température', hr: 'Fréquence cardiaque', hum: 'Humidité' };
+  const msg = `⚠️ ${names[key]}: ${key === 'temp' ? value.toFixed(1) : Math.round(value)}${unit} - Hors plage normale`;
+  await push(ref(db, `patient_data/${currentPatientId}/alerts`), { msg, ts: Date.now(), read: false, type: key });
+}
+
+/* ═══ MÉDICAMENTS ════════════════════════════════════════════════════════════ */
+function renderMeds(data) {
+  const morning = [], afternoon = [], night = [];
+  Object.entries(data).forEach(([key, med]) => {
+    if (med.period === 'morning') morning.push({ key, ...med });
+    else if (med.period === 'afternoon') afternoon.push({ key, ...med });
+    else if (med.period === 'night') night.push({ key, ...med });
+  });
+  
+  fillMedList('meds-m', morning);
+  fillMedList('meds-a', afternoon);
+  fillMedList('meds-n', night);
+}
+
+function renderMedsDoctor(data) {
+  const morning = [], afternoon = [], night = [];
+  Object.entries(data).forEach(([key, med]) => {
+    if (med.period === 'morning') morning.push({ key, ...med });
+    else if (med.period === 'afternoon') afternoon.push({ key, ...med });
+    else if (med.period === 'night') night.push({ key, ...med });
+  });
+  
+  fillMedListDoctor('meds-m-doctor', morning);
+  fillMedListDoctor('meds-a-doctor', afternoon);
+  fillMedListDoctor('meds-n-doctor', night);
+}
+
+function fillMedList(id, items) {
+  const el = $(id);
+  if (!el) return;
+  if (!items.length) { el.innerHTML = '<div class="med-empty">Aucun médicament</div>'; return; }
+  
+  el.innerHTML = items.map(item => `
+    <label class="med-item">
+      <input type="checkbox" onchange="this.closest('.med-item').classList.toggle('checked',this.checked)">
+      <div class="med-info"><div class="med-name">${escapeHtml(item.name)}</div><div class="med-dose">${escapeHtml(item.dosage || 'Selon prescription')}</div></div>
+      <span class="chk-ic">✓</span>
+    </label>`).join('');
+}
+
+function fillMedListDoctor(id, items) {
+  const el = $(id);
+  if (!el) return;
+  if (!items.length) { el.innerHTML = '<div class="med-empty">Aucun médicament</div>'; return; }
+  
+  el.innerHTML = items.map(item => `
+    <div class="med-item">
+      <div class="med-info"><div class="med-name">${escapeHtml(item.name)}</div><div class="med-dose">${escapeHtml(item.dosage || 'Selon prescription')}</div></div>
+      <button class="del-med" onclick="window.deleteMedicationDoctor('${item.key}')">🗑️</button>
+    </div>`).join('');
+}
+
+window.deleteMedicationDoctor = async (key) => {
+  if (currentRole !== 'doctor' || !currentPatientId) return;
+  await remove(ref(db, `patient_data/${currentPatientId}/medications/${key}`));
+  showToast('Médicament supprimé');
+};
+
+window.addMedicationDoctor = async () => {
+  if (currentRole !== 'doctor' || !currentPatientId) return;
+  const name = $('new-med-name-doctor')?.value.trim();
+  const period = $('new-med-period-doctor')?.value;
+  const dosage = $('new-med-dosage-doctor')?.value.trim();
+  if (!name) { showToast('Nom du médicament requis', true); return; }
+  
+  const newKey = `med_${Date.now()}`;
+  await set(ref(db, `patient_data/${currentPatientId}/medications/${newKey}`), {
+    name, period, dosage: dosage || 'Selon prescription', createdAt: Date.now()
+  });
+  $('new-med-name-doctor').value = '';
+  $('new-med-dosage-doctor').value = '';
+  showToast('Médicament ajouté');
+};
+
+/* ═══ ALERTES ════════════════════════════════════════════════════════════════ */
+function renderAlerts(alerts) {
+  const container = $('alerts-list');
+  if (!container) return;
+  if (!alerts.length) { container.innerHTML = '<div class="alert-empty">✅ Aucune alerte - Tout va bien</div>'; return; }
+  
+  container.innerHTML = alerts.map(alert => `
+    <div class="alert-item ${alert.read ? 'read' : 'unread'}">
+      <div class="alert-dot"></div>
+      <div class="alert-content"><div class="alert-msg">${escapeHtml(alert.msg)}</div><div class="alert-time">${timeAgo(alert.ts)}</div></div>
+    </div>`).join('');
+}
+
+function renderAlertsDoctor(alerts) {
+  const container = $('alerts-list-doctor');
+  if (!container) return;
+  if (!alerts.length) { container.innerHTML = '<div class="alert-empty">✅ Aucune alerte - Tout va bien</div>'; return; }
+  
+  container.innerHTML = alerts.map(alert => `
+    <div class="alert-item ${alert.read ? 'read' : 'unread'}">
+      <div class="alert-dot"></div>
+      <div class="alert-content"><div class="alert-msg">${escapeHtml(alert.msg)}</div><div class="alert-time">${timeAgo(alert.ts)}</div></div>
+      <button class="alert-delete" onclick="window.deleteAlertDoctor('${alert.key}')">🗑️</button>
+    </div>`).join('');
+}
+
+window.deleteAlertDoctor = async (key) => {
+  if (currentRole !== 'doctor' || !currentPatientId) return;
+  await remove(ref(db, `patient_data/${currentPatientId}/alerts/${key}`));
+  showToast('Alerte supprimée');
+};
+
+window.clearAllAlertsDoctor = async () => {
+  if (currentRole !== 'doctor' || !currentPatientId) return;
+  await remove(ref(db, `patient_data/${currentPatientId}/alerts`));
+  showToast('Toutes les alertes supprimées');
+};
+
+function timeAgo(ts) {
+  const s = Math.floor((Date.now() - ts) / 1000);
+  if (s < 60) return 'à l\'instant';
+  if (s < 3600) return `il y a ${Math.floor(s/60)} min`;
+  if (s < 86400) return `il y a ${Math.floor(s/3600)}h`;
+  return `il y a ${Math.floor(s/86400)}j`;
+}
+
+/* ═══ IA FIFI AI ═════════════════════════════════════════════════════════════ */
+async function callGemini(prompt) {
+  try {
+    const response = await fetch(GEMINI_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.7, maxOutputTokens: 300 }
+      })
+    });
+    const json = await response.json();
+    if (json.error) throw new Error(json.error.message);
+    return json.candidates?.[0]?.content?.parts?.[0]?.text || 'Je ne peux pas répondre pour le moment.';
+  } catch(e) {
+    return `⚠️ IA temporairement indisponible. Données: Temp:${latestTemp?.toFixed(1)||'?'}°C, Coeur:${Math.round(latestHR)||'?'} BPM, Humidité:${Math.round(latestHum)||'?'}%`;
+  }
+}
+
+async function autoAnalyze() {
+  if (!currentPatientId || currentRole === 'doctor') return;
+  
+  const advice = await callGemini(
+    `Tu es FIFI AI, assistant santé bienveillant. Données patient: Température=${latestTemp || '?'}°C (normale 36-37.5), Fréquence cardiaque=${latestHR || '?'} BPM (normale 60-100), Humidité=${latestHum || '?'}% (normale 30-70). Donne UN conseil court, personnalisé et utile (max 100 mots) en français. Sois encourageant.`
+  );
+  
+  const chatContainer = $('ai-chat');
+  if (!chatContainer) return;
+  const msgDiv = document.createElement('div');
+  msgDiv.className = 'ai-msg ai';
+  msgDiv.innerHTML = `<div class="ai-bubble">🤖 <strong>FIFI AI (30s):</strong><br>${advice}</div>`;
+  chatContainer.appendChild(msgDiv);
+  chatContainer.scrollTop = chatContainer.scrollHeight;
+  
+  while (chatContainer.children.length > 50) chatContainer.removeChild(chatContainer.firstChild);
+}
+
+window.sendManualMessage = async () => {
+  const input = $('ai-input');
+  if (!input) return;
+  const msg = input.value.trim();
+  if (!msg) return;
+  input.value = '';
+  
+  const chatContainer = $('ai-chat');
+  if (!chatContainer) return;
+  const userDiv = document.createElement('div');
+  userDiv.className = 'ai-msg user';
+  userDiv.innerHTML = `<div class="ai-bubble">${escapeHtml(msg)}</div>`;
+  chatContainer.appendChild(userDiv);
+  
+  const context = `Données patient: Temp=${latestTemp?.toFixed(1)||'?'}°C, Coeur=${Math.round(latestHR)||'?'} BPM, Humidité=${Math.round(latestHum)||'?'}%. Question: ${msg}`;
+  const reply = await callGemini(`Tu es FIFI AI, assistant santé francophone bienveillant. ${context} Réponds de façon claire, précise et utile (max 150 mots).`);
+  
+  const aiDiv = document.createElement('div');
+  aiDiv.className = 'ai-msg ai';
+  aiDiv.innerHTML = `<div class="ai-bubble">🤖 FIFI AI: ${reply}</div>`;
+  chatContainer.appendChild(aiDiv);
+  chatContainer.scrollTop = chatContainer.scrollHeight;
+};
+
+/* ═══ SESSION ═══════════════════════════════════════════════════════════════ */
+function checkSession() {
+  const savedUser = sessionStorage.getItem('currentUser');
+  if (savedUser) {
+    try {
+      currentUser = JSON.parse(savedUser);
+      currentRole = currentUser.role;
+      currentPatientId = currentUser.uid;
+      initializeAppAfterLogin();
+    } catch(e) {
+      sessionStorage.removeItem('currentUser');
+      showScreen('auth-screen');
+    }
+  } else {
+    showScreen('auth-screen');
+  }
+}
+
+/* ═══ INIT ═══════════════════════════════════════════════════════════════════ */
+document.addEventListener('DOMContentLoaded', () => {
+  checkSession();
+  
+  $('login-btn')?.addEventListener('click', handleLogin);
+  $('register-btn')?.addEventListener('click', handleRegister);
+  $('logout-btn')?.addEventListener('click', handleLogout);
+  $('clear-alerts-doctor-btn')?.addEventListener('click', clearAllAlertsDoctor);
+  $('send-ai-btn')?.addEventListener('click', sendManualMessage);
+  $('add-med-doctor-btn')?.addEventListener('click', addMedicationDoctor);
+  
+  document.querySelectorAll('#patient-views .tab-btn').forEach(btn => {
+    btn.addEventListener('click', () => setTab('patient-views', btn.dataset.tab));
+  });
+  
+  document.querySelectorAll('#doctor-views .tab-btn').forEach(btn => {
+    btn.addEventListener('click', () => setTab('doctor-views', btn.dataset.tab));
+  });
+  
+  document.querySelectorAll('.auth-tab').forEach(tab => {
+    tab.addEventListener('click', () => {
+      document.querySelectorAll('.auth-tab').forEach(t => t.classList.remove('active'));
+      tab.classList.add('active');
+      document.querySelectorAll('.auth-panel').forEach(p => p.classList.remove('active'));
+      $(tab.textContent === 'Connexion' ? 'login-panel' : 'register-panel').classList.add('active');
+    });
+  });
+  
+  $('login-password')?.addEventListener('keypress', (e) => { if(e.key === 'Enter') handleLogin(); });
+  $('ai-input')?.addEventListener('keypress', (e) => { if(e.key === 'Enter') sendManualMessage(); });
+});
+</script>
+
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+:root {
+  --primary: #0d9488;
+  --primary-light: #14b8a6;
+  --primary-dark: #0f766e;
+  --bg: #f0fdf4;
+  --surface: #ffffff;
+  --surface-light: #f8fafc;
+  --border: #e2e8f0;
+  --text: #1e293b;
+  --text-muted: #64748b;
+  --success: #10b981;
+  --warning: #f59e0b;
+  --danger: #ef4444;
+  --temp: #e74c3c;
+  --hr: #e67e22;
+  --hum: #3498db;
+  --radius: 16px;
+}
+
+body { font-family: 'Inter', sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; }
+.hidden { display: none !important; }
+.screen { min-height: 100vh; }
+
+/* AUTH SCREEN */
+.auth-container {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, #ccfbf1 0%, #f0fdf4 100%);
+  padding: 20px;
+}
+.auth-card {
+  background: var(--surface);
+  border-radius: var(--radius);
+  padding: 40px;
+  width: 100%;
+  max-width: 480px;
+  box-shadow: 0 20px 25px -5px rgb(0 0 0 / 0.1);
+  border: 1px solid var(--border);
+}
+.auth-logo { display: flex; align-items: center; gap: 12px; margin-bottom: 32px; }
+.auth-logo-ic { width: 48px; height: 48px; background: linear-gradient(135deg, var(--primary), var(--primary-light)); border-radius: 14px; display: flex; align-items: center; justify-content: center; font-size: 24px; }
+.auth-logo span { font-size: 28px; font-weight: 700; color: var(--primary-dark); }
+.auth-tabs { display: flex; gap: 12px; margin-bottom: 24px; border-bottom: 2px solid var(--border); }
+.auth-tab { background: none; border: none; padding: 12px 24px; font-size: 16px; font-weight: 600; color: var(--text-muted); cursor: pointer; }
+.auth-tab.active { color: var(--primary); border-bottom: 2px solid var(--primary); margin-bottom: -2px; }
+.auth-panel { display: none; }
+.auth-panel.active { display: block; }
+.field { margin-bottom: 16px; }
+.field label { display: block; font-size: 13px; font-weight: 600; color: var(--text-muted); margin-bottom: 6px; }
+.field input, .field select { width: 100%; padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; font-size: 14px; font-family: inherit; background: var(--surface-light); outline: none; }
+.field input:focus, .field select:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(13,148,136,0.1); }
+.btn-primary { width: 100%; padding: 12px; background: linear-gradient(135deg, var(--primary), var(--primary-light)); border: none; border-radius: 12px; color: white; font-weight: 600; font-size: 15px; cursor: pointer; }
+.btn-primary:hover { opacity: 0.9; }
+
+/* APP HEADER */
+.app-header {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 12px 28px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  position: sticky;
+  top: 0;
+  z-index: 100;
+}
+.logo { display: flex; align-items: center; gap: 8px; }
+.logo-ic { width: 36px; height: 36px; background: linear-gradient(135deg, var(--primary), var(--primary-light)); border-radius: 10px; display: flex; align-items: center; justify-content: center; font-size: 18px; }
+.logo span { font-size: 20px; font-weight: 700; color: var(--primary-dark); }
+.header-right { display: flex; align-items: center; gap: 16px; }
+.user-info { display: flex; flex-direction: column; align-items: flex-end; }
+.user-name { font-size: 14px; font-weight: 600; }
+.user-email { font-size: 11px; color: var(--text-muted); }
+.role-badge { padding: 6px 14px; border-radius: 20px; font-size: 12px; font-weight: 600; }
+.role-badge.patient { background: #dcfce7; color: #166534; }
+.role-badge.doctor { background: #dbeafe; color: #1e40af; }
+.btn-outline { background: none; border: 1px solid var(--border); padding: 6px 14px; border-radius: 10px; font-size: 13px; cursor: pointer; }
+.btn-outline:hover { border-color: var(--danger); color: var(--danger); }
+
+/* NAVIGATION */
+.nav {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 0 24px;
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+}
+.tab-btn {
+  background: none;
+  border: none;
+  padding: 14px 20px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-muted);
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+}
+.tab-btn:hover { color: var(--primary); }
+.tab-btn.active { color: var(--primary); border-bottom-color: var(--primary); }
+
+/* MAIN CONTENT */
+.main { padding: 28px; max-width: 1400px; margin: 0 auto; }
+.section-header { margin-bottom: 24px; }
+.section-header h2 { font-size: 24px; font-weight: 700; color: var(--primary-dark); }
+.section-header p { color: var(--text-muted); font-size: 14px; margin-top: 4px; }
+
+/* VITAL CARDS */
+.vitals-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px; margin-bottom: 32px; }
+.vital-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 24px; transition: transform 0.2s; }
+.vital-card:hover { transform: translateY(-2px); }
+.vital-header { display: flex; align-items: center; gap: 14px; margin-bottom: 20px; }
+.vital-icon { width: 52px; height: 52px; border-radius: 14px; display: flex; align-items: center; justify-content: center; font-size: 24px; }
+.vital-icon.temp { background: #fee2e2; }
+.vital-icon.hr { background: #fff3e3; }
+.vital-icon.hum { background: #e0f2fe; }
+.vital-title { font-weight: 600; font-size: 14px; color: var(--text-muted); }
+.vital-value { font-size: 48px; font-weight: 700; font-family: 'JetBrains Mono', monospace; margin-bottom: 8px; }
+.vital-value.temp { color: var(--temp); }
+.vital-value.hr { color: var(--hr); }
+.vital-value.hum { color: var(--hum); }
+.vital-status { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; padding: 4px 10px; border-radius: 20px; margin-bottom: 16px; }
+.vital-status.ok { background: #dcfce7; color: #166534; }
+.vital-status.warn { background: #fed7aa; color: #9a3412; }
+.chart-wrap { height: 160px; margin-top: 16px; }
+
+/* MEDICATIONS */
+.meds-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px; }
+.med-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+.med-card-header { padding: 16px 20px; background: var(--surface-light); border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 12px; }
+.med-ic { font-size: 24px; }
+.med-card-header span { font-weight: 600; }
+.med-list { padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+.med-item { display: flex; align-items: center; justify-content: space-between; background: var(--surface-light); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+.med-item input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--primary); cursor: pointer; }
+.med-name { font-weight: 600; font-size: 14px; }
+.med-dose { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+.chk-ic { color: var(--success); font-size: 16px; opacity: 0; }
+.med-item.checked .chk-ic { opacity: 1; }
+.med-item.checked .med-name { text-decoration: line-through; opacity: 0.6; }
+.del-med { background: none; border: none; color: var(--danger); cursor: pointer; font-size: 18px; padding: 0 6px; }
+.med-empty { text-align: center; padding: 32px; color: var(--text-muted); }
+
+/* DOCTOR SECTION */
+.doctor-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 24px; margin-bottom: 24px; }
+.doctor-card h3 { margin-bottom: 16px; color: var(--primary-dark); }
+.doctor-card input, .doctor-card textarea, .doctor-card select { width: 100%; padding: 10px 14px; border: 1px solid var(--border); border-radius: 10px; font-family: inherit; margin-bottom: 12px; background: var(--surface-light); }
+.doctor-card button { background: var(--primary); color: white; border: none; padding: 10px 20px; border-radius: 10px; cursor: pointer; }
+.doctor-card button:hover { opacity: 0.85; }
+.patient-selector { margin-bottom: 20px; }
+.patient-selector select { width: 100%; padding: 12px; border-radius: 12px; border: 1px solid var(--border); font-size: 14px; background: var(--surface-light); }
+.doctor-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 24px; }
+.doctor-stat-card { background: var(--surface-light); padding: 16px; border-radius: 14px; text-align: center; border: 1px solid var(--border); }
+.doctor-stat-card .label { font-size: 13px; color: var(--text-muted); }
+.doctor-stat-card .value { font-size: 28px; font-weight: 700; margin-top: 8px; }
+
+/* ALERTS */
+.alerts-list { max-height: 500px; overflow-y: auto; }
+.alert-item { display: flex; align-items: center; justify-content: space-between; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; margin-bottom: 10px; }
+.alert-item.unread { border-left: 4px solid var(--warning); background: #fffbeb; }
+.alert-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warning); flex-shrink: 0; }
+.alert-content { flex: 1; margin: 0 12px; }
+.alert-msg { font-size: 13px; }
+.alert-time { font-size: 11px; color: var(--text-muted); margin-top: 4px; }
+.alert-delete { background: none; border: none; color: var(--danger); cursor: pointer; font-size: 16px; }
+.alert-empty { text-align: center; padding: 40px; color: var(--text-muted); }
+
+/* AI CHAT */
+.ai-container { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); height: 500px; display: flex; flex-direction: column; overflow: hidden; }
+.ai-chat { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+.ai-msg { display: flex; }
+.ai-msg.user { justify-content: flex-end; }
+.ai-msg.ai { justify-content: flex-start; }
+.ai-bubble { max-width: 80%; padding: 12px 16px; border-radius: 18px; font-size: 13.5px; line-height: 1.5; }
+.ai-msg.user .ai-bubble { background: var(--primary); color: white; border-bottom-right-radius: 4px; }
+.ai-msg.ai .ai-bubble { background: var(--surface-light); border: 1px solid var(--border); border-bottom-left-radius: 4px; }
+.ai-input-row { padding: 16px; border-top: 1px solid var(--border); display: flex; gap: 10px; }
+.ai-input-row input { flex: 1; padding: 12px; border: 1px solid var(--border); border-radius: 12px; font-family: inherit; outline: none; background: var(--surface-light); }
+.ai-input-row input:focus { border-color: var(--primary); }
+.ai-input-row button { background: var(--primary); border: none; border-radius: 12px; padding: 0 20px; color: white; font-weight: 600; cursor: pointer; }
+
+/* TOAST */
+#toast { position: fixed; bottom: 30px; left: 50%; transform: translateX(-50%) translateY(20px); padding: 12px 24px; border-radius: 40px; font-size: 13px; font-weight: 500; opacity: 0; transition: all 0.3s; z-index: 1000; pointer-events: none; color: white; }
+#toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+@media (max-width: 768px) {
+  .main { padding: 16px; }
+  .vitals-grid { grid-template-columns: 1fr; }
+  .doctor-stats { grid-template-columns: 1fr; }
+  .auth-card { margin: 16px; padding: 24px; }
+}
+</style>
+</head>
+<body>
+
+<!-- AUTHENTIFICATION -->
+<div id="auth-screen" class="screen">
+  <div class="auth-container">
+    <div class="auth-card">
+      <div class="auth-logo"><div class="auth-logo-ic">💙</div><span>FIFI</span></div>
+      <div class="auth-tabs"><button class="auth-tab active">Connexion</button><button class="auth-tab">Inscription</button></div>
+      <div id="login-panel" class="auth-panel active">
+        <div class="field"><label>Email</label><input type="email" id="login-email" placeholder="patient@example.com"></div>
+        <div class="field"><label>Mot de passe</label><input type="password" id="login-password" placeholder="••••••••"></div>
+        <button class="btn-primary" id="login-btn">Se connecter</button>
+      </div>
+      <div id="register-panel" class="auth-panel">
+        <div class="field"><label>Nom complet</label><input type="text" id="register-name" placeholder="Jean Dupont"></div>
+        <div class="field"><label>Email</label><input type="email" id="register-email" placeholder="email@example.com"></div>
+        <div class="field"><label>Mot de passe</label><input type="password" id="register-password" placeholder="4+ caractères"></div>
+        <div class="field"><label>Rôle</label><select id="register-role"><option value="patient">Patient</option><option value="doctor">Docteur</option></select></div>
+        <button class="btn-primary" id="register-btn">Créer un compte</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- APPLICATION PATIENT -->
+<div id="app-screen" class="screen hidden">
+  <header class="app-header">
+    <div class="logo"><div class="logo-ic">💙</div><span>FIFI</span></div>
+    <div class="header-right">
+      <div class="user-info"><span class="user-name" id="user-displayname">-</span><span class="user-email" id="user-email">-</span></div>
+      <span class="role-badge" id="role-badge">👤 Patient</span>
+      <button class="btn-outline" id="logout-btn">Déconnexion</button>
+    </div>
+  </header>
+
+  <div id="patient-views">
+    <nav class="nav">
+      <button class="tab-btn active" data-tab="dashboard">📊 Dashboard</button>
+      <button class="tab-btn" data-tab="medications">💊 Médicaments</button>
+      <button class="tab-btn" data-tab="ai">🤖 FIFI AI</button>
+      <button class="tab-btn" data-tab="alerts">🔔 Alertes</button>
+    </nav>
+    <main class="main">
+      <div id="patient-views-dashboard" class="tab-panel">
+        <div class="section-header"><h2>Tableau de bord</h2><p>Données vitales sauvegardées toutes les 1 min - Affichage 10 dernières minutes</p></div>
+        <div class="vitals-grid">
+          <div class="vital-card"><div class="vital-header"><div class="vital-icon temp">🌡️</div><div><div class="vital-title">Température</div><div class="vital-value temp" id="temp-value">---°C</div></div></div><div class="vital-status ok" id="temp-status">Chargement…</div><div class="chart-wrap"><canvas id="temp-chart"></canvas></div></div>
+          <div class="vital-card"><div class="vital-header"><div class="vital-icon hr">❤️</div><div><div class="vital-title">Fréquence cardiaque</div><div class="vital-value hr" id="hr-value">--- BPM</div></div></div><div class="vital-status ok" id="hr-status">Chargement…</div><div class="chart-wrap"><canvas id="hr-chart"></canvas></div></div>
+          <div class="vital-card"><div class="vital-header"><div class="vital-icon hum">💧</div><div><div class="vital-title">Humidité</div><div class="vital-value hum" id="hum-value">---%</div></div></div><div class="vital-status ok" id="hum-status">Chargement…</div><div class="chart-wrap"><canvas id="hum-chart"></canvas></div></div>
+        </div>
+      </div>
+      <div id="patient-views-medications" class="tab-panel hidden">
+        <div class="section-header"><h2>Mes médicaments</h2><p>Cochez les prises effectuées</p></div>
+        <div class="meds-grid">
+          <div class="med-card"><div class="med-card-header"><span class="med-ic">☀️</span><span>Matin</span></div><div class="med-list" id="meds-m"></div></div>
+          <div class="med-card"><div class="med-card-header"><span class="med-ic">🌤️</span><span>Après-midi</span></div><div class="med-list" id="meds-a"></div></div>
+          <div class="med-card"><div class="med-card-header"><span class="med-ic">🌙</span><span>Nuit</span></div><div class="med-list" id="meds-n"></div></div>
+        </div>
+      </div>
+      <div id="patient-views-ai" class="tab-panel hidden">
+        <div class="section-header"><h2>🤖 FIFI AI</h2><p>Analyse automatique toutes les 30 secondes</p></div>
+        <div class="ai-container"><div class="ai-chat" id="ai-chat"><div class="ai-msg ai"><div class="ai-bubble">Bonjour ! Je suis FIFI AI. Je surveille vos données et vous donne des conseils toutes les 30 secondes. 💙</div></div></div><div class="ai-input-row"><input type="text" id="ai-input" placeholder="Posez votre question..."><button id="send-ai-btn">Envoyer</button></div></div>
+      </div>
+      <div id="patient-views-alerts" class="tab-panel hidden">
+        <div class="section-header"><h2>🔔 Alertes santé</h2></div>
+        <div class="alerts-list" id="alerts-list"></div>
+      </div>
+    </main>
+  </div>
+
+  <!-- VUE DOCTEUR -->
+  <div id="doctor-views" style="display:none">
+    <nav class="nav">
+      <button class="tab-btn active" data-tab="doctor-dashboard">📊 Patient</button>
+      <button class="tab-btn" data-tab="doctor-medications">💊 Médicaments</button>
+      <button class="tab-btn" data-tab="doctor-alerts">🔔 Alertes</button>
+    </nav>
+    <main class="main">
+      <div id="doctor-views-doctor-dashboard" class="tab-panel">
+        <div class="section-header"><h2>👨‍⚕️ Suivi patient</h2></div>
+        <div class="doctor-card patient-selector"><h3>📋 Sélectionner un patient</h3><select id="patient-select" onchange="selectPatient(this.value)"><option value="">Chargement...</option></select></div>
+        <div class="doctor-stats"><div class="doctor-stat-card"><div class="label">🌡️ Température</div><div class="value" id="doctor-temp">---°C</div></div><div class="doctor-stat-card"><div class="label">❤️ Fréquence cardiaque</div><div class="value" id="doctor-hr">--- BPM</div></div><div class="doctor-stat-card"><div class="label">💧 Humidité</div><div class="value" id="doctor-hum">---%</div></div></div>
+        <div class="doctor-card"><h3>📊 Courbes des 10 dernières minutes</h3><div class="chart-wrap" style="height:180px"><canvas id="temp-chart-doctor"></canvas></div><div class="chart-wrap" style="height:180px; margin-top:20px"><canvas id="hr-chart-doctor"></canvas></div><div class="chart-wrap" style="height:180px; margin-top:20px"><canvas id="hum-chart-doctor"></canvas></div></div>
+      </div>
+      <div id="doctor-views-doctor-medications" class="tab-panel hidden">
+        <div class="section-header"><h2>💊 Gestion des médicaments</h2></div>
+        <div class="doctor-card"><h3>➕ Ajouter un médicament</h3><input type="text" id="new-med-name-doctor" placeholder="Nom du médicament"><input type="text" id="new-med-dosage-doctor" placeholder="Posologie"><select id="new-med-period-doctor"><option value="morning">☀️ Matin</option><option value="afternoon">🌤️ Après-midi</option><option value="night">🌙 Nuit</option></select><button id="add-med-doctor-btn">Ajouter</button></div>
+        <div class="meds-grid">
+          <div class="med-card"><div class="med-card-header"><span class="med-ic">☀️</span><span>Matin</span></div><div class="med-list" id="meds-m-doctor"></div></div>
+          <div class="med-card"><div class="med-card-header"><span class="med-ic">🌤️</span><span>Après-midi</span></div><div class="med-list" id="meds-a-doctor"></div></div>
+          <div class="med-card"><div class="med-card-header"><span class="med-ic">🌙</span><span>Nuit</span></div><div class="med-list" id="meds-n-doctor"></div></div>
+        </div>
+      </div>
+      <div id="doctor-views-doctor-alerts" class="tab-panel hidden">
+        <div class="section-header"><h2>🔔 Alertes patient</h2></div>
+        <div class="doctor-card"><button id="clear-alerts-doctor-btn" style="background:var(--danger)">🗑️ Supprimer toutes les alertes</button></div>
+        <div class="alerts-list" id="alerts-list-doctor"></div>
+      </div>
+    </main>
+  </div>
+</div>
+
+<div id="toast"></div>
+</body>
+</html>
